@@ -18,7 +18,7 @@ bl_info = {
     "name": "Advanced Material Override",
     "blender": (4, 2, 0),
     "category": "Material",
-    "version": (2, 0, 0),
+    "version": (2, 0, 1),
     "author": "Nana Beniako",
     "description": "Non-destructive material override with an exclude list",
     "location": "Properties > Material / View Layer",
@@ -84,20 +84,94 @@ def group_result(tree, identifier):
     return next((s for s in node.inputs if s.identifier == identifier), None) if node else None
 
 
-def constant(sock, stack=()):
+def constant(sock, stack=(), depth=0):
     """Value of an input if it is constant, else None. `stack`: enclosing group nodes."""
     out = source(sock)
-    if out is None:
-        value = getattr(sock, "default_value", None)
-        return tuple(value) if hasattr(value, "__len__") else value
+    if out is not None:
+        return output_value(out, stack, depth + 1) if depth < 64 else None
+    value = getattr(sock, "default_value", None)
+    return tuple(value)[:3] if hasattr(value, "__len__") and not isinstance(value, str) else value
+
+
+def output_value(out, stack, depth):
+    """Work out what a node outputs, for the nodes that asset add-ons put between
+    a fixed value and the shader. Returns None when it varies or is unknown."""
     node = out.node
+
+    def value(sock):
+        return constant(sock, stack, depth)
+
+    def vector(sock):
+        v = value(sock)
+        return None if v is None or isinstance(v, str) else v if isinstance(v, tuple) else (v,) * 3
+
+    def is_black(v):
+        return v is not None and max(map(abs, v)) < 1e-6
+
+    black = (0.0, 0.0, 0.0)
     if node.type in {'VALUE', 'RGB'}:
-        value = node.outputs[0].default_value
-        return tuple(value) if hasattr(value, "__len__") else value
-    if node.type == 'GROUP_INPUT' and stack:
-        outer = next((s for s in stack[-1].inputs if s.identifier == out.identifier), None)
-        if outer is not None:
-            return constant(outer, stack[:-1])
+        v = node.outputs[0].default_value
+        return tuple(v)[:3] if hasattr(v, "__len__") else v
+    if node.type == 'GROUP_INPUT':
+        outer = next((s for s in stack[-1].inputs if s.identifier == out.identifier), None) if stack else None
+        return constant(outer, stack[:-1], depth) if outer is not None else None
+    if node.type == 'GROUP':
+        inner = group_result(node.node_tree, out.identifier) if node.node_tree else None
+        return constant(inner, (*stack, node), depth) if inner is not None else None
+    if node.type == 'TEX_IMAGE':
+        return black if node.image is None and out.identifier == 'Color' else None
+
+    if node.type == 'MATH':
+        a, b = as_float(value(node.inputs[0])), as_float(value(node.inputs[1]))
+        if node.operation == 'MULTIPLY' and 0.0 in (a, b):
+            return 0.0
+        if a is None or b is None:
+            return None
+        result = {'ADD': a + b, 'SUBTRACT': a - b, 'MULTIPLY': a * b,
+                  'MINIMUM': min(a, b), 'MAXIMUM': max(a, b)}.get(node.operation)
+        return min(max(result, 0.0), 1.0) if result is not None and node.use_clamp else result
+
+    if node.type in {'MIX', 'MIX_RGB'}:
+        inputs = [s for s in node.inputs if s.enabled]
+        if len(inputs) != 3 or getattr(node, "factor_mode", 'UNIFORM') != 'UNIFORM':
+            return None
+        fac = as_float(value(inputs[0]))
+        a, b = vector(inputs[1]), vector(inputs[2])
+        blend = node.blend_type if getattr(node, "data_type", 'RGBA') == 'RGBA' else 'MIX'
+        if fac == 0.0:
+            return a
+        if blend == 'MULTIPLY' and (is_black(a) or (fac == 1.0 and is_black(b))):
+            return black
+        if blend == 'MIX' and fac == 1.0:
+            return b
+        if is_black(a) and is_black(b) and blend in {
+                'MIX', 'ADD', 'MULTIPLY', 'SCREEN', 'OVERLAY', 'SUBTRACT', 'DARKEN',
+                'LIGHTEN', 'HUE', 'SATURATION', 'COLOR', 'VALUE'}:
+            return black
+        if None in (fac, a, b):
+            return None
+        if blend == 'MIX':
+            return tuple(x + (y - x) * fac for x, y in zip(a, b))
+        if blend == 'MULTIPLY':
+            return tuple(x * (1 - fac + fac * y) for x, y in zip(a, b))
+        if blend == 'ADD':
+            return tuple(x + fac * y for x, y in zip(a, b))
+        return None
+
+    if node.type == 'BRIGHTCONTRAST':
+        color = vector(node.inputs['Color'])
+        bright, contrast = (as_float(value(node.inputs[i])) for i in (1, 2))
+        if None in (color, bright, contrast):
+            return None
+        return tuple(max((1 + contrast) * c + bright - contrast * 0.5, 0.0) for c in color)
+    if node.type == 'HUE_SAT':
+        gain, fac = as_float(value(node.inputs['Value'])), as_float(value(node.inputs[3]))
+        return black if is_black(vector(node.inputs['Color'])) or (gain, fac) == (0.0, 1.0) else None
+    if node.type in {'GAMMA', 'RGBTOBW', 'SEPARATE_COLOR', 'SEPRGB'}:
+        return black if is_black(vector(node.inputs[0])) else None
+    if node.type == 'CLAMP':
+        v, low, high = (as_float(value(s)) for s in node.inputs)
+        return min(max(v, low), high) if None not in (v, low, high) else None
     return None
 
 
@@ -121,21 +195,27 @@ def alpha_input(node):
 
 def upstream_types(sock):
     """Types of all nodes that influence `sock`, including inside groups."""
-    types, seen, todo = set(), set(), [sock]
+    types, seen, todo = set(), set(), [(sock, ())]
     while todo:
-        out = source(todo.pop())
+        sock, stack = todo.pop()
+        out = source(sock)
         if out is None:
             continue
         node = out.node
-        if node.as_pointer() in seen:
-            continue
-        seen.add(node.as_pointer())
         types.add(node.type)
-        if node.type == 'GROUP' and node.node_tree:
-            inner = group_result(node.node_tree, out.identifier)
-            if inner is not None:
-                todo.append(inner)
-        todo.extend(node.inputs)
+        if node.type == 'GROUP':  # only the group inputs this output really uses
+            inner = group_result(node.node_tree, out.identifier) if node.node_tree else None
+            if inner is not None and len(stack) < 64:
+                todo.append((inner, (*stack, node)))
+        elif node.type == 'GROUP_INPUT':
+            outer = next((s for s in stack[-1].inputs if s.identifier == out.identifier), None) if stack else None
+            if outer is not None:
+                todo.append((outer, stack[:-1]))
+        else:
+            key = (node.as_pointer(), *(n.as_pointer() for n in stack))
+            if key not in seen:
+                seen.add(key)
+                todo.extend((s, stack) for s in node.inputs)
     return types
 
 
@@ -247,8 +327,8 @@ class Extractor:
             sock.default_value = value
 
     def value_of(self, sock):
-        out = source(sock)
-        return out if out is not None else as_float(constant(sock))
+        value = as_float(constant(sock))
+        return value if value is not None else source(sock)
 
     def lerp(self, tree, a, b, fac):
         if not hasattr(fac, "node"):
