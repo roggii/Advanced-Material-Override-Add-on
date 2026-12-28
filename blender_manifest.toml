@@ -1,20 +1,21 @@
-schema_version = "1.1.0"
+schema_version = "1.0.0"
 
 id = "advanced_material_override_cycles_style"
-version = "1.1.0"
+version = "2.0.0"
 name = "Advanced Material Override"
-tagline = "Dynamic material override with exclude list"
+tagline = "Non-destructive material override with an exclude list"
 maintainer = "Nana Beniako <nanayawbeniako@gmail.com>"
 type = "add-on"
 
-tags = ["Material", "Rendering"]
+website = "https://github.com/roggii/Advanced-Material-Override-Add-on"
+tags = ["Material", "Render"]
 
-blender_version_min = "3.0.0"
+blender_version_min = "4.2.0"
 
 license = [
   "SPDX:GPL-3.0-or-later",
 ]
 
 copyright = [
-  "2024 Nana Beniako",
+  "2024-2026 Nana Beniako",
 ]
